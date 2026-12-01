@@ -49,9 +49,12 @@ runs:
         fi
         safe_version=$(printf '%s' "$version" | tr -d '\n\r')
         echo "version=$safe_version" >> "$GITHUB_OUTPUT"
-        echo "dir=$HOME/.atlas-bin" >> "$GITHUB_OUTPUT"
+        safe_dir=$(printf '%s' "$HOME/.atlas-bin" | tr -d '\n\r')
+        echo "dir=$safe_dir" >> "$GITHUB_OUTPUT"
         # Cache keys cannot contain commas, keep them to a safe character set.
-        echo "key=atlas-bin-v1-$RUNNER_OS-$RUNNER_ARCH-${version//[^A-Za-z0-9._-]/_}-" >> "$GITHUB_OUTPUT"
+        raw_key="atlas-bin-v1-$RUNNER_OS-$RUNNER_ARCH-${version//[^A-Za-z0-9._-]/_}-"
+        safe_key=$(printf '%s' "$raw_key" | tr -d '\n\r')
+        echo "key=$safe_key" >> "$GITHUB_OUTPUT"
     - name: Restore Atlas Binary
       id: atlas-bin-cache
       if: runner.os != 'Windows'
@@ -106,7 +109,8 @@ runs:
         $targetPath = "$env:LocalAppData\Programs\Atlas"
         New-Item -Path $targetPath -ItemType Directory -Force
         curl -L $url -o "$targetPath\atlas.exe"
-        Add-Content $env:GITHUB_PATH "$targetPath"
+        $safePath = $targetPath -replace "[\r\n]", ""
+        Add-Content $env:GITHUB_PATH "$safePath"
     - name: Trim Token
       if: inputs.cloud-token != ''
       id: trim_token

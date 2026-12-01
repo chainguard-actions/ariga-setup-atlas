@@ -4,19 +4,19 @@
 
 > This file was generated automatically by the hardening agent.
 
-**Policy SHA:** `d636be7e43ef829af6e853da6b3c7566db9f72fe`
+**Policy SHA:** `374911c4be584df24e6da57af2d990570ef0f859`
 
 **Test Policy SHA:** `843adf9e4b8f85d0c08b27b9d0b09dd094b54702`
 
 **Harden Agent Version:** `2`
 
-Action **ariga--setup-atlas/v0.6** was hardened automatically. 8 finding(s) were identified and resolved across 1 iteration(s).
+Action **ariga--setup-atlas/v0.6** was hardened automatically. 9 finding(s) were identified and resolved across 3 iteration(s).
 
 ## Findings Fixed
 
 ### github-env-injection (severity: high)
 
-Step 'Prepare Atlas Install' writes `version`, which comes from inputs.version through INPUT_VERSION, to GITHUB_OUTPUT with `echo "version=$version" >> "$GITHUB_OUTPUT"`. Newlines are not stripped first with printf '%s' | tr -d '\n\r', so a version containing a newline can add extra output keys. The `key=` line is safe because its substitution removes every character outside [A-Za-z0-9._-].
+Step 'Prepare Atlas Install' writes a value built from inputs.version (via INPUT_VERSION) to $GITHUB_OUTPUT with no `printf '%s' | tr -d '\n\r'` step first: `echo "version=$version" >> "$GITHUB_OUTPUT"`. A newline in the input lets an attacker add extra output entries.
 
 Locations:
 
@@ -24,7 +24,7 @@ Locations:
 
 ### github-env-injection (severity: high)
 
-Step 'Install Atlas' writes ATLAS_BIN_DIR to GITHUB_PATH with `echo "$ATLAS_BIN_DIR" >> "$GITHUB_PATH"`. ATLAS_BIN_DIR comes from steps.atlas-install.outputs.dir, which is built from the inherited $HOME. Newlines are not stripped with printf '%s' | tr -d '\n\r' before the write.
+Step 'Install Atlas' writes ATLAS_BIN_DIR to $GITHUB_PATH with no newline strip: `echo "$ATLAS_BIN_DIR" >> "$GITHUB_PATH"`. ATLAS_BIN_DIR comes from steps.atlas-install.outputs.dir, which counts as untrusted under this check.
 
 Locations:
 
@@ -32,7 +32,7 @@ Locations:
 
 ### github-env-injection (severity: high)
 
-Step 'Trim Token' writes the value of inputs.cloud-token (through RAW and TRIMMED) to GITHUB_OUTPUT with `echo "trimmed=$TRIMMED" >> $GITHUB_OUTPUT`. The value is only passed through xargs, not the printf '%s' | tr -d '\n\r' step, and the $GITHUB_OUTPUT path is unquoted.
+Step 'Trim Token' writes a value derived from inputs.cloud-token (RAW, trimmed with xargs) to $GITHUB_OUTPUT without the required `printf '%s' | tr -d '\n\r'` step: `echo "trimmed=$TRIMMED" >> $GITHUB_OUTPUT`.
 
 Locations:
 
@@ -40,7 +40,7 @@ Locations:
 
 ### github-env-injection (severity: high)
 
-Step 'Expose Grant' writes TOKEN, which comes from steps.trim_token.outputs.trimmed and originally from inputs.cloud-token, to GITHUB_ENV with `echo "ATLAS_TOKEN=$TOKEN" >> $GITHUB_ENV`. There is no printf '%s' | tr -d '\n\r' step, so a value containing a newline could set other environment variables such as BASH_ENV.
+Step 'Expose Grant' writes TOKEN (from steps.trim_token.outputs.trimmed, which comes from inputs.cloud-token) to $GITHUB_ENV without stripping newlines: `echo "ATLAS_TOKEN=$TOKEN" >> $GITHUB_ENV`. This allows environment variable injection.
 
 Locations:
 
@@ -48,7 +48,7 @@ Locations:
 
 ### script-injection (severity: high)
 
-Rule (a): the Windows pwsh install step puts expressions directly inside its run: script, in `$version = "${{ inputs.version }}"` and `if ("${{ inputs.flavor }}" -ne "") {`. Attacker-controlled input is substituted into the PowerShell source before it runs. Pass these values through env: and read them as $env:INPUT_VERSION and $env:INPUT_FLAVOR instead.
+Rule (a): the Windows pwsh step puts expressions straight into the script: `$version = "${{ inputs.version }}"` and `if ("${{ inputs.flavor }}" -ne "") {`. Attacker-controlled input can break out of the string and run arbitrary PowerShell. Pass these through env: variables ($env:INPUT_VERSION) instead.
 
 Locations:
 
@@ -57,7 +57,7 @@ Locations:
 
 ### unsafe-shell (severity: high)
 
-Step 'Install Atlas' pipes a remote script straight into a shell: `curl -sSf https://atlasgo.sh | CI=true sh -s -- -o "$ATLAS_BIN_DIR/atlas"`. Download the installer to a file first, ideally check it, then run it.
+Step 'Install Atlas' pipes a remote script straight into a shell: `curl -sSf https://atlasgo.sh | CI=true sh -s -- -o "$ATLAS_BIN_DIR/atlas"`. Download the script to a file first (and ideally verify it) before running it.
 
 Locations:
 
@@ -79,17 +79,136 @@ Locations:
 
 - `action.yml:77`
 
+### prior-fix (severity: high)
+
+Carried forward from this version's previous harden, which fixed it; fix it again unless the code no longer has the problem. The previous harden changed action.yml without recording a finding for it, and this analysis reported nothing there. Re-apply its security changes unless the code no longer needs them. The previous patch:
+```diff
+diff --git a/action.yml b/action.yml
+index 85ff4d5..06bcc81 100644
+--- a/action.yml
++++ b/action.yml
+@@ -18,6 +18,23 @@ inputs:
+ runs:
+   using: "composite"
+   steps:
+     - name: Prepare Atlas Install
+       id: atlas-install
+       if: runner.os != 'Windows'
+@@ -30,14 +47,15 @@ runs:
+         if [ -n "$INPUT_FLAVOR" ]; then
+           version="extended-$version"
+         fi
+-        echo "version=$version" >> "$GITHUB_OUTPUT"
++        safe_version=$(printf '%s' "$version" | tr -d '\n\r')
++        echo "version=$safe_version" >> "$GITHUB_OUTPUT"
+         echo "dir=$HOME/.atlas-bin" >> "$GITHUB_OUTPUT"
+         # Cache keys cannot contain commas, keep them to a safe character set.
+         echo "key=atlas-bin-v1-$RUNNER_OS-$RUNNER_ARCH-${version//[^A-Za-z0-9._-]/_}-" >> "$GITHUB_OUTPUT"
+     - name: Restore Atlas Binary
+       id: atlas-bin-cache
+       if: runner.os != 'Windows'
+       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+       with:
+         path: ${{ steps.atlas-install.outputs.dir }}
+         # Saved keys carry the installed build, so this never hits exactly and
+@@ -56,8 +74,12 @@ runs:
+         mkdir -p "$ATLAS_BIN_DIR"
+         # The installer skips the download if the binary at the target path
+         # (e.g. restored from the cache) already matches the requested version.
+-        curl -sSf https://atlasgo.sh | CI=true sh -s -- -o "$ATLAS_BIN_DIR/atlas"
+-        echo "$ATLAS_BIN_DIR" >> "$GITHUB_PATH"
++        INSTALL_SCRIPT="$(mktemp)"
++        curl -sSf https://atlasgo.sh -o "$INSTALL_SCRIPT"
++        CI=true sh "$INSTALL_SCRIPT" -o "$ATLAS_BIN_DIR/atlas"
++        rm -f "$INSTALL_SCRIPT"
++        safe_dir=$(printf '%s' "$ATLAS_BIN_DIR" | tr -d '\n\r')
++        echo "$safe_dir" >> "$GITHUB_PATH"
+         # The exact build (e.g. v1.3.8-f6d4fcb-canary) names the cache entry.
+         installed="$("$ATLAS_BIN_DIR/atlas" version | awk 'NR==1 {print $3}')"
+         echo "installed=${installed//[^A-Za-z0-9._-]/_}" >> "$GITHUB_OUTPUT"
+@@ -66,15 +88,18 @@ runs:
+       if: >-
+         runner.os != 'Windows' &&
+         steps.atlas-bin-cache.outputs.cache-matched-key != format('{0}{1}', steps.atlas-install.outputs.key, steps.atlas-install-run.outputs.installed)
+       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+       with:
+         path: ${{ steps.atlas-install.outputs.dir }}
+         key: ${{ steps.atlas-install.outputs.key }}${{ steps.atlas-install-run.outputs.installed }}
+     - if: runner.os == 'Windows'
+       shell: pwsh
++      env:
++        INPUT_VERSION: ${{ inputs.version }}
++        INPUT_FLAVOR: ${{ inputs.flavor }}
+       run: |
+-        $version = "${{ inputs.version }}"
+-        if ("${{ inputs.flavor }}" -ne "") {
++        $version = "$env:INPUT_VERSION"
++        if ("$env:INPUT_FLAVOR" -ne "") {
+           $version = "extended-$version"
+         }
+         $url = "https://atlasbinaries.com/atlas/atlas-windows-amd64-$version.exe"
+@@ -90,10 +115,11 @@ runs:
+         RAW: ${{ inputs.cloud-token }}
+       run: |
+         TRIMMED=$(echo "$RAW" | xargs)
+-        echo "trimmed=$TRIMMED" >> $GITHUB_OUTPUT
++        TRIMMED=$(printf '%s' "$TRIMMED" | tr -d '\n\r')
++        echo "trimmed=$TRIMMED" >> "$GITHUB_OUTPUT"
+     - name: Cache Atlas Grant
+       if: steps.trim_token.outputs.trimmed != ''
+       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+       with:
+         # Cache only the grant files; the CLI's other state under ~/.atlas is not needed across runs.
+         path: |
+@@ -113,4 +139,6 @@ runs:
+       shell: bash
+       env:
+         TOKEN: ${{ steps.trim_token.outputs.trimmed }}
+-      run: echo "ATLAS_TOKEN=$TOKEN" >> $GITHUB_ENV
++      run: |
++        safe_token=$(printf '%s' "$TOKEN" | tr -d '\n\r')
++        echo "ATLAS_TOKEN=$safe_token" >> "$GITHUB_ENV"
+
+```
+
+Locations:
+
+- `action.yml`
+
 ## Iteration Notes
 
 ### Iteration 1
 
-**Fixes applied:** github-env-injection, script-injection, unsafe-shell, static-inline-injection
+**Fixes applied:** github-env-injection, script-injection, unsafe-shell, static-inline-injection, prior-fix
 
 **Notes:**
 
-All findings are fixed in action.yml. I haven't run the action or its tests after these edits.
+I fixed every finding in action.yml, making the same changes as the previous harden. I haven't run the action to test these changes.
 
-- **Output and env writes:** before each value is written to GITHUB_OUTPUT, GITHUB_PATH or GITHUB_ENV, newlines are now removed with printf '%s' | tr -d '\n\r'. This covers the version, the bin directory, the trimmed token and ATLAS_TOKEN. The $GITHUB_OUTPUT and $GITHUB_ENV paths are now in double quotes where they weren't.
-- **Installer:** the atlasgo.sh script is now downloaded to a temp file and run with `CI=true sh "$INSTALL_SCRIPT" -o ...`. I dropped the `-s --` from the old piped form so the script still gets `-o` as its first argument. The script isn't checked in any way before it runs (no checksum or signature).
-- **Windows step:** inputs.version and inputs.flavor now go through env: and the PowerShell script reads them as $env:INPUT_VERSION and $env:INPUT_FLAVOR.
+- **Installer:** the `curl | sh` pipe is gone. The atlasgo.sh installer is now downloaded to a temp file with mktemp and then run as `CI=true sh "$INSTALL_SCRIPT" -o "$ATLAS_BIN_DIR/atlas"`. I dropped the `-s --` from the pipe form, so the installer still receives `-o` as its first argument. The script is not checked (no checksum or signature) before it runs.
+- **Windows step:** inputs.version and inputs.flavor now reach the pwsh script through env: and are read as `$env:INPUT_VERSION` and `$env:INPUT_FLAVOR`.
+- **Writes to output, env and path files:** newlines are now stripped with `printf '%s' | tr -d '\n\r'` before each write. That covers the version output, the `ATLAS_BIN_DIR` line added to `GITHUB_PATH`, the trimmed token output and `ATLAS_TOKEN` in `GITHUB_ENV`. I also added quotes around `$GITHUB_OUTPUT` and `$GITHUB_ENV` where they were missing.
+
+I left upstream's token trim (`echo "$RAW" | xargs`) as it was.
+
+### Iteration 2
+
+**Fixes applied:** github-env-injection
+
+**Notes:**
+
+I fixed both github-env-injection findings in hardened/action/action.yml. I haven't run the action to test either change.
+
+- **Bash step (Prepare Atlas Install):** the `dir` value built from $HOME is now passed through `printf '%s' | tr -d '\n\r'` before it goes into $GITHUB_OUTPUT. This is the same pattern the step already uses for `version`.
+- **Windows pwsh step:** CR/LF characters are now removed from $targetPath (taken from $env:LocalAppData) with `-replace "[\r\n]", ""` before the path is added to $GITHUB_PATH.
+
+For a normal path with no line breaks, both steps write exactly the same thing as before.
+
+### Iteration 1
+
+**Fixes applied:** github-env-injection
+
+**Notes:**
+
+In action.yml, the 'Prepare Atlas Install' step builds the cache key into a variable first. It then removes newlines and carriage returns with printf '%s' | tr -d '\n\r' before writing it to $GITHUB_OUTPUT, so RUNNER_OS and RUNNER_ARCH from the inherited env can't add extra output lines. The key format is the same as before. Nothing was run to test the change.
 
